@@ -187,6 +187,14 @@ func TestSyncerRollbackRejectsStaleBatch(t *testing.T) {
 		"DisconnectBlock", mock.Anything, uint32(7), disconnected,
 		&fork, map[uint32]*chainhash.Hash{100: nil},
 	).Return(nil).Once()
+
+	// The rewind re-registers the persisted watch set on the open
+	// subscription, since outputs spent by rewound txns are watch
+	// candidates again.
+	store.On("LoadWatchSet", mock.Anything, uint32(7)).
+		Return(db.WatchSet{}, nil).Once()
+	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
 	t.Cleanup(func() {
 		store.AssertExpectations(t)
 		backend.AssertExpectations(t)
@@ -8736,11 +8744,13 @@ func TestScanBatchAncestry(t *testing.T) {
 	client.On("GetBlocks", connectedHashes).
 		Return([]*wire.MsgBlock{first, connected}, nil).Once()
 
-	// Only the connected retry commits a credit and refreshes its live watch
-	// on the active subscription; the fixture verifies these calls on cleanup.
+	// The first advance rewinds the old branch, which re-registers the
+	// watch set on the active subscription, and the connected retry commits
+	// a credit and refreshes its live watch again; the fixture verifies these
+	// calls on cleanup.
 	attachTestSubscription(t, s, client)
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+		Return(nil).Twice()
 	client.On("NotifySpent", []*wire.OutPoint{
 		{
 			Hash: tx.TxHash(),
@@ -9734,6 +9744,10 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 	source.On("GetBlockHashes", int64(1), int64(2)).Return(hashes, nil).Once()
 	source.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
 
+	// The detach re-registers the watch set on the open subscription.
+	source.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+
 	// Act from the worker's settled state. Deliver a stale lower detach
 	// between public reads, without another scan that could mask a change.
 	ready, err := s.advanceChainSync(ctx)
@@ -10079,6 +10093,92 @@ func TestSyncerDisconnectBlockRevokesSyncedState(t *testing.T) {
 	require.Equal(t, fork.Hash, tip.Hash)
 	require.False(t, s.inLiveMode)
 	require.Equal(t, syncStateSyncing, s.syncState())
+}
+
+// TestSyncerDisconnectBlockRefreshesLiveWatches verifies that a live
+// disconnect that rewinds Wallet history re-registers the persisted watch set
+// on the open subscription. The rewind moves the disconnected txns back to
+// unmined, which makes the outputs they spent watch candidates again; a
+// Neutrino subscription only reports a later re-confirmation of such a spend
+// if those outputs are registered again.
+func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite Wallet synced to losing block 2 while the
+	// chain source has already replaced height 2, and attach a live
+	// subscription that records watch registrations.
+	ctx := t.Context()
+	store, _, id := newSQLScriptVault(t)
+	src := &bwmock.Chain{}
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chainParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	fork := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+	orphan := db.Block{
+		Height:    2,
+		Hash:      chainhash.Hash{2},
+		Timestamp: time.Unix(3, 0).UTC(),
+	}
+	replacement := db.Block{
+		Height:    2,
+		Hash:      chainhash.Hash{3},
+		Timestamp: time.Unix(4, 0).UTC(),
+	}
+	require.NoError(t, store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     id,
+		SyncedBlocks: []db.Block{genesis, fork, orphan},
+	}))
+
+	s := newTestSyncer(
+		Config{
+			Name:        "sql-watch-only-scripts",
+			Chain:       src,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, id,
+	)
+	s.state.Store(uint32(syncStateSynced))
+	s.inLiveMode = true
+
+	ev := attachTestSubscription(t, s, nil)
+	t.Cleanup(func() { ev.sub.AssertExpectations(t) })
+	ev.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+		Return(nil).Once()
+
+	forkHeader := &wire.BlockHeader{
+		PrevBlock: genesis.Hash,
+		Timestamp: fork.Timestamp,
+	}
+	replacementHeader := &wire.BlockHeader{
+		PrevBlock: fork.Hash,
+		Timestamp: replacement.Timestamp,
+	}
+
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&replacement.Hash, int32(2), nil).Times(2)
+	src.On("GetBlockHash", int64(1)).Return(&fork.Hash, nil).Once()
+	src.On("GetBlockHeader", &fork.Hash).Return(forkHeader, nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{replacement.Hash}, nil).Once()
+	src.On("GetBlockHeaders", []chainhash.Hash{replacement.Hash}).
+		Return([]*wire.BlockHeader{replacementHeader}, nil).Once()
+
+	// Act: Reconcile the live disconnect of the losing block.
+	err := s.disconnectBlock(ctx, wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 2, Hash: orphan.Hash},
+		Time:  orphan.Timestamp,
+	})
+
+	// Assert: The rewind succeeded. The Once expectation on WatchAddrs,
+	// checked on cleanup, requires exactly one registration.
+	require.NoError(t, err)
 }
 
 // TestSyncerReconcileDisconnectRejectsNonCurrentChain verifies that
