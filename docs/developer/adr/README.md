@@ -62,7 +62,7 @@ relationship metadata, but do not rewrite its historical decision body.
 - [ADR 0012: Wallet Root Mode and Account Custody](./0012-wallet-level-watch-only-uniformity.md)
   preserves immutable root mode while permitting imported XPub accounts
   alongside local signing accounts, using provenance and output spendability.
-- [ADR 0013: Normalized Account and Address Identity](./0013-normalized-account-address-identity.md) - Normalizes SQL account/address identity around nullable account numbers, derived-address path rows, and accountless raw imports.
+- [ADR 0013: Normalized Account and Address Identity](./0013-normalized-account-address-identity.md) - Normalizes SQL account/address identity around nullable account numbers, derived-address path rows, and accountless raw imports. ADR 0021 amends it for legacy kvdb imported fingerprints.
 - [ADR 0014: Durable SQL Database Identity](./0014-sql-database-identity.md) -
   Defines the durable role-wallet identity and identity-first initialization
   order for SQLite and PostgreSQL.
@@ -91,3 +91,7 @@ relationship metadata, but do not rewrite its historical decision body.
   Overflow](./0020-retry-sync-after-block-stream-overflow.md) restarts the
   sync loop after a block stream overflow instead of stopping the Wallet. It
   amends ADR 0017.
+- [ADR 0021: Legacy Imported Fingerprint Rows in
+  kvdb](./0021-legacy-imported-fingerprint-rows.md) reads a legacy imported
+  account's native fingerprint as known, zero included, and marks omitted
+  fingerprints in a separate bucket. It amends ADR 0013.

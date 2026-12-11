@@ -1,5 +1,17 @@
 # ADR 0013: Normalized Account and Address Identity
 
+## Status
+
+- **Status:** Accepted
+
+## Relationships
+
+- **Amends:** None.
+- **Supersedes:** None.
+- **Amended by:** [ADR 0021](0021-legacy-imported-fingerprint-rows.md) for
+  how kvdb reads legacy imported rows without a side-bucket fingerprint.
+- **Superseded by:** None.
+
 ## 1. Context
 
 The SQL wallet store originally modeled account and address variants by mixing
