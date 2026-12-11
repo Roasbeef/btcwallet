@@ -73,11 +73,12 @@ func (p *outsidePayer) spend(h *bwtest.HarnessTest, coin wire.OutPoint,
 }
 
 // testUnminedReplacedPaymentCleared verifies that an incoming payment its
-// sender replaces away stops being a wallet coin once the wallet retries it
-// (btcwallet#1620). The replacement spends only the sender's coin and pays
-// only the sender, so the receiving wallet never observes it; without the
-// missing-inputs cleanup the dead payment stays a spendable unconfirmed coin
-// across restarts.
+// sender replaces away stops being a wallet coin (btcwallet#1620), and that
+// retrying the wallet's unmined transactions does not bring it back. The
+// replacement spends only the sender's coin and pays only the sender. The
+// wallet watches the payment's foreign input (ADR 0022), so the confirmed
+// replacement is delivered and drops the payment at once; before that watch,
+// only the missing-inputs cleanup on retry removed the dead payment.
 //
 // The case needs a full node: the cleanup relies on testmempoolaccept.
 func testUnminedReplacedPaymentCleared(h *bwtest.HarnessTest) {
@@ -134,20 +135,9 @@ func testUnminedReplacedPaymentCleared(h *bwtest.HarnessTest) {
 	h.MineBlockWithTx(replacement)
 	h.AssertWalletSynced(receiver)
 
-	// The live wallet cannot see the replacement, so the payment is still
-	// listed until the wallet next retries its unmined transactions.
-	_, err = receiver.GetUtxo(h.Context(), paymentOut)
-	require.NoError(h, err)
-
-	// Re-entering live mode, as a restart or reconnect does, retries the
-	// wallet's unmined transactions. A short resync takes the same path.
-	_, tipHeight := h.GetBestBlock()
-	require.NoError(h, receiver.Resync(h.Context(), uint32(tipHeight-1)))
-	h.AssertWalletSynced(receiver)
-
-	// Assert: the retry finds the payment's input spent and the payment no
-	// longer counts as a wallet coin.
-	err = wait.NoError(func() error {
+	// paymentDropped reports nil once the payment is no longer a wallet
+	// coin.
+	paymentDropped := func() error {
 		_, err := receiver.GetUtxo(h.Context(), paymentOut)
 		switch {
 		case err == nil:
@@ -159,8 +149,23 @@ func testUnminedReplacedPaymentCleared(h *bwtest.HarnessTest) {
 		default:
 			return err
 		}
-	}, pollTimeout)
-	require.NoError(h, err)
+	}
+
+	// The wallet watches the payment's foreign input, so the confirmed
+	// replacement is delivered and drops the payment without waiting for
+	// a retry. The intermediate state, where the payment is still listed
+	// until the wallet retries its unmined transactions, no longer exists.
+	require.NoError(h, wait.NoError(paymentDropped, pollTimeout))
+
+	// Re-entering live mode, as a restart or reconnect does, retries the
+	// wallet's unmined transactions. A short resync takes the same path.
+	_, tipHeight := h.GetBestBlock()
+	require.NoError(h, receiver.Resync(h.Context(), uint32(tipHeight-1)))
+	h.AssertWalletSynced(receiver)
+
+	// Assert: the retry has nothing left to clear, and the payment stays
+	// out of the wallet's coins.
+	require.NoError(h, paymentDropped())
 
 	utxos, err := receiver.ListUnspent(h.Context(), wallet.UtxoQuery{
 		MaxConfs: math.MaxInt32,
