@@ -10286,7 +10286,10 @@ func TestSyncerDisconnectBlockRevokesSyncedState(t *testing.T) {
 // on the open subscription. The rewind moves the disconnected txns back to
 // unmined, which makes the outputs they spent watch candidates again; a
 // Neutrino subscription only reports a later re-confirmation of such a spend
-// if those outputs are registered again.
+// if those outputs are registered again. Here a payment to the wallet
+// confirmed in the losing block is rewound, so its foreign input must now be
+// watched as well, or a confirmed competitor would not be delivered while the
+// wallet stays live.
 func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 	t.Parallel()
 
@@ -10294,7 +10297,7 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 	// chain source has already replaced height 2, and attach a live
 	// subscription that records watch registrations.
 	ctx := t.Context()
-	store, _, id := newSQLScriptVault(t)
+	store, vault, id := newSQLScriptVault(t)
 	src := &bwmock.Chain{}
 	t.Cleanup(func() { src.AssertExpectations(t) })
 
@@ -10323,6 +10326,26 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 		SyncedBlocks: []db.Block{genesis, fork, orphan},
 	}))
 
+	// A payment to an imported wallet script, spending a foreign coin, was
+	// confirmed in the losing block.
+	vector := sqlScriptVectors(t)[0]
+	importSQLScript(
+		t, store, vault, id, vector.addrType, vector.scriptPubKey,
+		vector.stored,
+	)
+
+	payment := spendTx(
+		vector.scriptPubKey, wire.OutPoint{Hash: chainhash.Hash{9}},
+	)
+	require.NoError(t, store.CreateTx(ctx, db.CreateTxParams{
+		WalletID: id,
+		Tx:       payment,
+		Received: orphan.Timestamp,
+		Block:    &orphan,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	}))
+
 	s := newTestSyncer(
 		Config{
 			Name:        "sql-watch-only-scripts",
@@ -10337,6 +10360,34 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 	t.Cleanup(func() { ev.sub.AssertExpectations(t) })
 	ev.sub.On("WatchAddrs", mock.Anything, mock.Anything).
 		Return(nil).Once()
+
+	// The refreshed set holds the payment's credit, with the script it
+	// pays, and its foreign input, which carries no script.
+	want := []chain.WatchedOutput{{
+		OutPoint: wire.OutPoint{Hash: payment.TxHash()},
+		PkScript: vector.scriptPubKey,
+	}, {
+		OutPoint: payment.TxIn[0].PreviousOutPoint,
+	}}
+	ev.sub.On("WatchOutputs", mock.Anything,
+		mock.MatchedBy(func(outputs []chain.WatchedOutput) bool {
+			if len(outputs) != len(want) {
+				return false
+			}
+
+			for _, output := range outputs {
+				match := func(w chain.WatchedOutput) bool {
+					return w.OutPoint == output.OutPoint &&
+						bytes.Equal(w.PkScript, output.PkScript)
+				}
+				if !slices.ContainsFunc(want, match) {
+					return false
+				}
+			}
+
+			return true
+		}),
+	).Return(nil).Once()
 
 	forkHeader := &wire.BlockHeader{
 		PrevBlock: genesis.Hash,
@@ -10362,8 +10413,9 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 		Time:  orphan.Timestamp,
 	})
 
-	// Assert: The rewind succeeded. The Once expectation on WatchAddrs,
-	// checked on cleanup, requires exactly one registration.
+	// Assert: The rewind succeeded. The Once expectations on WatchAddrs
+	// and WatchOutputs, checked on cleanup, require exactly one
+	// registration of the payment's credit and foreign input.
 	require.NoError(t, err)
 }
 
