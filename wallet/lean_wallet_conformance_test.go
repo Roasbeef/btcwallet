@@ -53,13 +53,29 @@ var leanWatchUnchecked = map[string]string{
 		"does not watch the inputs of unmined rows off that branch",
 }
 
+// The event kinds of the model's alphabet (Formal/Wallet/Run.lean), as the
+// vectors and the oracle spell them.
+const (
+	leanEvMempool      = "mempool"
+	leanEvBlock        = "block"
+	leanEvDisconnect   = "disconnect"
+	leanEvDrop         = "drop"
+	leanEvRebroadcast  = "rebroadcast"
+	leanEvAuthor       = "author"
+	leanEvSendOk       = "sendOk"
+	leanEvSendFail     = "sendFail"
+	leanEvRemove       = "remove"
+	leanEvApplyVerdict = "applyVerdict"
+)
+
 // leanMissedDisconnect names both the model's missed-disconnect event and the
 // trace built on it.
 const leanMissedDisconnect = "missedDisconnect"
 
-// leanHeightBase is the real height of the model's block 0. The block below
-// it is recorded before every trace so that a disconnect of the model's first
-// block has a retained fork to rewind to.
+// leanHeightBase is the real height of the model's block 0 in a fresh
+// harness. Heights are counted from the base block below it, which is
+// recorded before every trace so that a disconnect of the model's first block
+// has a retained fork to rewind to.
 const leanHeightBase = 2
 
 // leanWOutPoint is a model outpoint: a model txid and an output index.
@@ -468,6 +484,27 @@ type leanHarness struct {
 	// gen makes a reconnected height's block hash differ from the
 	// disconnected one.
 	gen uint32
+
+	// manager owns the wallet, so a property test can stop it when it
+	// recycles the wallet.
+	manager *Manager
+
+	// nonce separates the transactions of successive cases replayed on one
+	// wallet: it is part of every synthetic funding input, and every model
+	// transaction descends from those.
+	nonce uint32
+
+	// top is the highest real height any case has used.
+	top uint32
+
+	// baseline holds the outpoints earlier cases left in the coin and
+	// watch views, and baseBalance their balance. The views drop them, so
+	// each case is compared on its own transactions.
+	baseline    map[wire.OutPoint]bool
+	baseBalance int64
+
+	// quiet turns off the per-step phantom log.
+	quiet bool
 }
 
 // newLeanHarness creates a wallet on the backend, derives the address that
@@ -493,6 +530,8 @@ func newLeanHarness(t *testing.T, backend string,
 	require.NoError(t, err)
 
 	h := &leanHarness{
+		manager:     m,
+		baseline:    make(map[wire.OutPoint]bool),
 		t:           t,
 		backend:     backend,
 		w:           w,
@@ -512,6 +551,7 @@ func newLeanHarness(t *testing.T, backend string,
 		WalletID: h.walletID,
 		SyncedTo: &h.base,
 	}))
+	h.top = h.base.Height
 
 	return h
 }
@@ -524,6 +564,7 @@ func leanHash(label string) chainhash.Hash {
 // newBlock returns a fresh block at a real height.
 func (h *leanHarness) newBlock(height uint32) db.Block {
 	h.gen++
+	h.top = max(h.top, height)
 
 	return db.Block{
 		Hash:   leanHash(fmt.Sprintf("lean-block-%d-%d", height, h.gen)),
@@ -569,7 +610,9 @@ func (h *leanHarness) msgTx(tx leanWTx) *wire.MsgTx {
 
 	if len(tx.Ins) == 0 {
 		op := wire.OutPoint{
-			Hash: leanHash(fmt.Sprintf("lean-fund-%d", tx.ID)),
+			Hash: leanHash(fmt.Sprintf(
+				"lean-fund-%d-%d", h.nonce, tx.ID,
+			)),
 		}
 		h.fundOps[op] = true
 		msg.AddTxIn(wire.NewTxIn(&op, nil, nil))
@@ -661,10 +704,11 @@ func (h *leanHarness) applyMempool(id uint32) error {
 }
 
 // connectBlock records a block's delivered transactions and the new tip in
-// one batch, as the syncer commits a block. A failed batch still advances the
-// tip, so that later heights keep the model's numbering.
+// one batch, as the syncer commits a block. A failed batch still tries to
+// advance the tip alone, so that later heights keep the model's numbering;
+// both errors are returned.
 func (h *leanHarness) connectBlock(delivered []uint32) error {
-	block := h.newBlock(uint32(len(h.blocks)) + leanHeightBase)
+	block := h.newBlock(h.base.Height + 1 + uint32(len(h.blocks)))
 
 	txs := make([]db.CreateTxParams, 0, len(delivered))
 	for _, id := range delivered {
@@ -677,12 +721,11 @@ func (h *leanHarness) connectBlock(delivered []uint32) error {
 		SyncedTo:     &block,
 	})
 	if err != nil {
-		require.NoError(h.t, h.store.ApplyTxBatch(
-			h.t.Context(), db.TxBatchParams{
-				WalletID: h.walletID,
-				SyncedTo: &block,
-			},
-		))
+		tipErr := h.store.ApplyTxBatch(h.t.Context(), db.TxBatchParams{
+			WalletID: h.walletID,
+			SyncedTo: &block,
+		})
+		err = errors.Join(err, tipErr)
 	}
 
 	h.blocks = append(h.blocks, block)
@@ -796,7 +839,7 @@ func (h *leanHarness) invalidate(id uint32) error {
 // modelOutPoint maps a real outpoint back to the model. The second result is
 // false for a synthetic funding input, which the model does not have.
 func (h *leanHarness) modelOutPoint(op wire.OutPoint) (leanWOutPoint, bool) {
-	if h.fundOps[op] {
+	if h.fundOps[op] || h.baseline[op] {
 		return leanWOutPoint{}, false
 	}
 
@@ -826,7 +869,7 @@ func (h *leanHarness) rows() []leanWRow {
 
 		row := leanWRow{ID: id, Status: info.Status.String()}
 		if info.Block != nil {
-			height := info.Block.Height - leanHeightBase
+			height := info.Block.Height - h.base.Height - 1
 			row.Block = &height
 		}
 
@@ -864,7 +907,7 @@ func (h *leanHarness) utxos() ([]leanWOutPoint, []leanWOutPoint, int64) {
 	})
 	require.NoError(h.t, err)
 
-	return all, spendable, int64(balance.Total)
+	return all, spendable, int64(balance.Total) - h.baseBalance
 }
 
 // watch reads the outpoints of LoadWatchSet and checks that the owned script
@@ -1015,7 +1058,7 @@ func (h *leanHarness) runStep(ev leanWEvent, prev []leanWRow,
 	// This is the bug class the model is about; log it whether or not
 	// the model's store agrees.
 	for _, op := range utxos {
-		if !slices.Contains(step.SpecUtxos, op) {
+		if !h.quiet && !slices.Contains(step.SpecUtxos, op) {
 			h.t.Logf("phantom: step %d lists %v, spec %v", step.Event,
 				op, leanSetString(step.SpecUtxos))
 		}
@@ -1031,7 +1074,7 @@ func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
 	step leanWStep) error {
 
 	switch ev.Kind {
-	case "mempool", "sendOk":
+	case leanEvMempool, leanEvSendOk:
 		// A send the backend accepts reaches the wallet as a mempool
 		// notification, delivered or not by the same filter.
 		if len(step.Delivered) > 0 {
@@ -1040,21 +1083,21 @@ func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
 			return h.applyMempool(ev.Tx.ID)
 		}
 
-	case "author", "sendFail", "remove", "applyVerdict",
+	case leanEvAuthor, leanEvSendFail, leanEvRemove, leanEvApplyVerdict,
 		leanMissedDisconnect:
 
 		return h.applyWalletEvent(ev, prev)
 
-	case "block":
+	case leanEvBlock:
 		return h.connectBlock(step.Delivered)
 
-	case "disconnect":
+	case leanEvDisconnect:
 		return h.disconnectTip()
 
-	case "drop":
+	case leanEvDrop:
 		// A drop changes only the backend's mempool.
 
-	case "rebroadcast":
+	case leanEvRebroadcast:
 		// The #1631 verdict is the model's: the store write runs only
 		// when the model turned a live row Failed.
 		if modelInvalidated(prev, step.Rows, ev.ID) {
@@ -1073,10 +1116,10 @@ func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
 // disconnect the store never sees.
 func (h *leanHarness) applyWalletEvent(ev leanWEvent, prev []leanWRow) error {
 	switch ev.Kind {
-	case "author":
+	case leanEvAuthor:
 		return h.author(ev.Tx.ID)
 
-	case "sendFail":
+	case leanEvSendFail:
 		// Only a malformed or script refusal cleans up
 		// (shouldRemoveTx); any other refusal retains the row.
 		if ev.Why == "invalid" {
@@ -1085,10 +1128,10 @@ func (h *leanHarness) applyWalletEvent(ev leanWEvent, prev []leanWRow) error {
 
 		require.Equal(h.t, "retained", ev.Why)
 
-	case "remove":
+	case leanEvRemove:
 		return h.remove(ev.ID)
 
-	case "applyVerdict":
+	case leanEvApplyVerdict:
 		if verdictApplies(prev, h.model[ev.ID], ev.Missing) {
 			return h.invalidate(ev.ID)
 		}
@@ -1228,14 +1271,14 @@ func TestLeanWalletLateNotice(t *testing.T) {
 // store's own watch set makes relevant except the withheld transaction.
 func (h *leanHarness) applyWithheld(ev leanWEvent, withheld uint32) {
 	switch ev.Kind {
-	case "mempool":
+	case leanEvMempool:
 		if ev.Tx.ID == withheld || !h.relevant(*ev.Tx) {
 			return
 		}
 
 		require.NoError(h.t, h.applyMempool(ev.Tx.ID))
 
-	case "block":
+	case leanEvBlock:
 		var delivered []uint32
 		for _, tx := range ev.Txs {
 			if tx.ID != withheld && h.relevant(tx) {
@@ -1299,7 +1342,7 @@ func runLeanLate(t *testing.T, backend string, late leanWLate) {
 // bare write the model's Store.recordMinedE describes. The harness's chain
 // does not advance.
 func (h *leanHarness) tryBlock(delivered []uint32, tip bool) error {
-	block := h.newBlock(uint32(len(h.blocks)) + leanHeightBase)
+	block := h.newBlock(h.base.Height + 1 + uint32(len(h.blocks)))
 
 	txs := make([]db.CreateTxParams, 0, len(delivered))
 	for _, id := range delivered {
@@ -1444,7 +1487,7 @@ func runLeanBlockErr(t *testing.T, backend string, trace leanWTrace,
 
 	for range tc.skip {
 		h.blocks = append(h.blocks,
-			h.newBlock(uint32(len(h.blocks))+leanHeightBase))
+			h.newBlock(h.base.Height+1+uint32(len(h.blocks))))
 	}
 
 	want := leanBlockErrOutcome{err: tc.goErr, reason: tc.reason}
