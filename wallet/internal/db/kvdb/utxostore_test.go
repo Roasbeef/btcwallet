@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -1972,4 +1973,254 @@ func newPurpose1017DerivedFixture(t *testing.T) (*Store, *waddrmgr.Manager,
 	require.NoError(t, err)
 
 	return store, mgr, txStore, derived
+}
+
+// newForeignP2WKHInput returns an input that spends a P2WPKH coin the wallet
+// does not own, together with that coin's output script. The witness carries a
+// placeholder signature and the real public key, which is all a watch read
+// needs to derive the spent script.
+func newForeignP2WKHInput(t *testing.T, index byte) (*wire.TxIn, []byte) {
+	t.Helper()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubKey := privKey.PubKey().SerializeCompressed()
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pubKey), &chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	prevOut := wire.OutPoint{Hash: chainhash.Hash{0xfe, index}, Index: 1}
+	txIn := wire.NewTxIn(
+		&prevOut, nil, wire.TxWitness{make([]byte, 71), pubKey},
+	)
+
+	return txIn, script
+}
+
+// claimantFixture holds a kvdb store with one confirmed credit, whose script
+// an unmined payment can pay to be owned by the wallet.
+type claimantFixture struct {
+	store   *Store
+	funding wire.OutPoint
+	script  []byte
+}
+
+// newClaimantFixture builds a kvdb store with one confirmed credit and returns
+// the credit's outpoint and owned script.
+func newClaimantFixture(t *testing.T) claimantFixture {
+	t.Helper()
+
+	store, mgr, txStore, cleanup := newCreditedFixture(t)
+	t.Cleanup(cleanup)
+
+	funding := creditAccountAddressAtHeight(
+		t, store.db, mgr, txStore, waddrmgr.KeyScopeBIP0084, 0,
+		btcutil.Amount(1000), 1, false,
+	)
+	credit, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		OutPoint: funding,
+	})
+	require.NoError(t, err)
+
+	return claimantFixture{
+		store:   store,
+		funding: funding,
+		script:  credit.PkScript,
+	}
+}
+
+// recordForeignClaimant records an unmined transaction that spends one foreign
+// P2WPKH coin, and returns it with the coin's output script. A non-nil
+// walletScript makes the transaction a payment to the wallet; otherwise it pays
+// a foreign script and is a bare claimant of the coin.
+func recordForeignClaimant(t *testing.T, store *Store, index byte,
+	walletScript []byte) (*wire.MsgTx, []byte) {
+
+	t.Helper()
+
+	txIn, script := newForeignP2WKHInput(t, index)
+	claimant := wire.NewMsgTx(2)
+	claimant.AddTxIn(txIn)
+
+	params := db.CreateTxParams{
+		WalletID: 0,
+		Tx:       claimant,
+		Received: time.Unix(1710004500, 0),
+		Status:   db.TxStatusPublished,
+	}
+	if walletScript != nil {
+		claimant.AddTxOut(wire.NewTxOut(6_000, walletScript))
+
+		params.Credits = map[uint32]address.Address{0: nil}
+	} else {
+		claimant.AddTxOut(wire.NewTxOut(6_000, []byte{txscript.OP_TRUE}))
+	}
+
+	err := store.CreateTx(t.Context(), params)
+	require.NoError(t, err)
+
+	return claimant, script
+}
+
+// recoveryOutPoints returns the outpoints of a recovery watch read.
+func recoveryOutPoints(utxos []db.UtxoInfo) []wire.OutPoint {
+	ops := make([]wire.OutPoint, 0, len(utxos))
+	for _, utxo := range utxos {
+		ops = append(ops, utxo.OutPoint)
+	}
+
+	return ops
+}
+
+// watchSetOutPoints returns the outpoints of a combined watch read.
+func watchSetOutPoints(watches db.WatchSet) []wire.OutPoint {
+	ops := make([]wire.OutPoint, 0, len(watches.Outputs))
+	for _, output := range watches.Outputs {
+		ops = append(ops, output.OutPoint)
+	}
+
+	return ops
+}
+
+// TestWatchReadsIncludeUnminedForeignInput verifies that both kvdb watch reads
+// return the foreign input of an unmined payment to the wallet, and skip the
+// input of an unmined transaction the wallet does not own. The input is the
+// only way a live subscription or a catch-up scan can observe a confirmed
+// competitor of the payment, so the recovery read must also carry the script
+// derived from the input's witness for compact filter matching. A transaction
+// that neither pays nor spends a credit changes no coin, and watching its
+// inputs would let a chain of replacements grow the set.
+func TestWatchReadsIncludeUnminedForeignInput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record an unmined payment of a foreign coin, and a bare
+	// claimant of another foreign coin.
+	fx := newClaimantFixture(t)
+
+	payment, script := recordForeignClaimant(t, fx.store, 1, fx.script)
+	foreign := payment.TxIn[0].PreviousOutPoint
+	paymentOut := wire.OutPoint{Hash: payment.TxHash()}
+
+	bare, _ := recordForeignClaimant(t, fx.store, 5, nil)
+
+	// Act: Read both watch sets.
+	watches, err := fx.store.LoadWatchSet(t.Context(), 0)
+	require.NoError(t, err)
+
+	utxos, err := fx.store.ListOutputsToWatch(t.Context(), 0)
+	require.NoError(t, err)
+
+	// Assert: The credits and the payment's foreign input are watched, and
+	// the recovery entry carries the P2WPKH script the input spends. The
+	// bare claimant's input is not watched.
+	watched := watchSetOutPoints(watches)
+	require.ElementsMatch(t, []wire.OutPoint{
+		fx.funding, paymentOut, foreign,
+	}, watched)
+	require.Contains(t, utxos, db.UtxoInfo{
+		OutPoint: foreign,
+		PkScript: script,
+	})
+	require.ElementsMatch(t, watched, recoveryOutPoints(utxos))
+	require.NotContains(t, watched, bare.TxIn[0].PreviousOutPoint)
+}
+
+// TestWatchReadsEndForeignInputWatch verifies that a foreign input leaves both
+// kvdb watch reads once its claimant is no longer unmined. A confirmed claimant
+// settled the spend, while a claimant removed by a confirmed competitor or by
+// invalidation has nothing left to replace.
+func TestWatchReadsEndForeignInputWatch(t *testing.T) {
+	t.Parallel()
+
+	// assertUnwatched checks that neither watch read returns op.
+	assertUnwatched := func(t *testing.T, store *Store, op wire.OutPoint) {
+		t.Helper()
+
+		watches, err := store.LoadWatchSet(t.Context(), 0)
+		require.NoError(t, err)
+		require.NotContains(t, watchSetOutPoints(watches), op)
+
+		utxos, err := store.ListOutputsToWatch(t.Context(), 0)
+		require.NoError(t, err)
+		require.NotContains(t, recoveryOutPoints(utxos), op)
+	}
+
+	t.Run("confirmed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record one unmined payment of a foreign coin.
+		fx := newClaimantFixture(t)
+		claimant, _ := recordForeignClaimant(t, fx.store, 2, fx.script)
+
+		// Act: Confirm the claimant itself.
+		err := fx.store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+			Transactions: []db.CreateTxParams{{
+				Tx:       claimant,
+				Received: time.Unix(1710004600, 0),
+				Block:    someBlock(t, 300),
+				Status:   db.TxStatusPublished,
+			}},
+		})
+		require.NoError(t, err)
+
+		// Assert: The settled input is no longer watched.
+		assertUnwatched(t, fx.store, claimant.TxIn[0].PreviousOutPoint)
+	})
+
+	t.Run("replaced claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record one unmined payment, then build a competitor
+		// that spends the same coin and pays elsewhere.
+		fx := newClaimantFixture(t)
+		claimant, _ := recordForeignClaimant(t, fx.store, 3, fx.script)
+		foreign := claimant.TxIn[0].PreviousOutPoint
+
+		competitor := wire.NewMsgTx(2)
+		competitor.AddTxIn(wire.NewTxIn(&foreign, nil, nil))
+		competitor.AddTxOut(wire.NewTxOut(5_000, []byte{txscript.OP_TRUE}))
+
+		// Act: Deliver the confirmed competitor as the syncer does.
+		err := fx.store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+			Transactions: []db.CreateTxParams{{
+				Tx:       competitor,
+				Received: time.Unix(1710004600, 0),
+				Block:    someBlock(t, 301),
+				Status:   db.TxStatusPublished,
+			}},
+		})
+		require.NoError(t, err)
+
+		// Assert: The legacy store removed the claimant, and the input
+		// is no longer watched.
+		_, err = fx.store.GetTx(t.Context(), db.GetTxQuery{
+			Txid: claimant.TxHash(),
+		})
+		require.ErrorIs(t, err, db.ErrTxNotFound)
+		assertUnwatched(t, fx.store, foreign)
+	})
+
+	t.Run("failed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record one unmined payment of a foreign coin.
+		fx := newClaimantFixture(t)
+		claimant, _ := recordForeignClaimant(t, fx.store, 4, fx.script)
+
+		// Act: Invalidate the claimant as a rebroadcast cleanup would.
+		err := fx.store.InvalidateUnminedTx(
+			t.Context(), db.InvalidateUnminedTxParams{
+				Txid: claimant.TxHash(),
+			},
+		)
+		require.NoError(t, err)
+
+		// Assert: The invalidated claimant's input is no longer watched.
+		assertUnwatched(t, fx.store, claimant.TxIn[0].PreviousOutPoint)
+	})
 }

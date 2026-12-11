@@ -927,6 +927,48 @@ func (q *Queries) ListRawImportedAddressScripts(ctx context.Context, arg ListRaw
 }
 
 const LoadWatchSet = `-- name: LoadWatchSet :many
+WITH RECURSIVE owned_branch (id) AS (
+    -- Seed with the eligible unmined rows the wallet owns: they create a
+    -- credit or spend one.
+    SELECT t.id
+    FROM transactions AS t
+    INNER JOIN eligible_transactions AS eligible
+        ON t.wallet_id = eligible.wallet_id AND t.id = eligible.id
+    WHERE
+        t.wallet_id = $1
+        AND t.block_height IS NULL
+        AND (
+            EXISTS (
+                SELECT 1 FROM utxos AS u
+                WHERE u.tx_id = t.id
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM tx_inputs AS claim
+                INNER JOIN transactions AS parent
+                    ON
+                        claim.wallet_id = parent.wallet_id
+                        AND claim.prev_tx_hash = parent.tx_hash
+                INNER JOIN utxos AS u
+                    ON
+                        parent.id = u.tx_id
+                        AND claim.prev_output_index = u.output_index
+                WHERE claim.wallet_id = t.wallet_id AND claim.tx_id = t.id
+            )
+        )
+    UNION
+    -- Add the recorded unmined ancestors whose outputs an owned row spends.
+    SELECT parent.id
+    FROM owned_branch AS child
+    INNER JOIN tx_inputs AS claim
+        ON claim.wallet_id = $1 AND child.id = claim.tx_id
+    INNER JOIN transactions AS parent
+        ON
+            claim.wallet_id = parent.wallet_id
+            AND claim.prev_tx_hash = parent.tx_hash
+    WHERE parent.block_height IS NULL AND parent.tx_status IN (0, 1)
+)
+
 SELECT
     FALSE AS is_outpoint,
     a.script_pub_key,
@@ -951,6 +993,25 @@ INNER JOIN utxos AS ou
     ON ot.id = ou.tx_id AND w.output_index = ou.output_index
 INNER JOIN addresses AS oa ON ou.address_id = oa.id
 WHERE w.wallet_id = $1
+UNION ALL
+SELECT DISTINCT
+    TRUE AS is_outpoint,
+    NULL::BYTEA AS script_pub_key,
+    claim.prev_tx_hash AS tx_hash,
+    claim.prev_output_index AS output_index
+FROM owned_branch AS branch
+INNER JOIN tx_inputs AS claim
+    ON claim.wallet_id = $1 AND branch.id = claim.tx_id
+WHERE
+    NOT EXISTS (
+        SELECT 1
+        FROM utxos AS u
+        INNER JOIN transactions AS parent ON u.tx_id = parent.id
+        WHERE
+            parent.wallet_id = claim.wallet_id
+            AND parent.tx_hash = claim.prev_tx_hash
+            AND u.output_index = claim.prev_output_index
+    )
 `
 
 type LoadWatchSetRow struct {
@@ -964,10 +1025,18 @@ type LoadWatchSetRow struct {
 // separate read transaction or second database round trip.
 // The row kind separates the two collections without multiplying them; NULLs
 // occupy fields that do not apply. The outpoint arm uses the same eligibility
-// view as the recovery query and adds the script each output pays.
+// view as the recovery query and adds the script each credit pays. A foreign
+// input row carries a NULL script, since its parent output is not stored.
 // The output's script comes from its owning address so Neutrino can match
 // the spend against block filters. Every UTXO row has an address and the
 // transaction hash is unique per wallet, so the joins keep one row per output.
+// Foreign inputs of the owned branch are watched too, so a confirmed
+// competitor that spends one is delivered and replaces the claimant. The
+// branch holds the eligible unmined rows that create or spend a credit, plus
+// their recorded unmined ancestors, all eligible by construction. A recorded
+// competitor is not on it, so its own inputs are not watched and replacement
+// hops with no wallet-adjacent input are not recorded in turn. Inputs that
+// spend a wallet credit are left to the credit arm above.
 func (q *Queries) LoadWatchSet(ctx context.Context, walletID int64) ([]LoadWatchSetRow, error) {
 	rows, err := q.db.Query(ctx, LoadWatchSet, walletID)
 	if err != nil {

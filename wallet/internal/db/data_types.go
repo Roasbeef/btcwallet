@@ -190,8 +190,8 @@ var (
 // --------------------
 
 // WatchSet contains persisted interests from one storage snapshot.
-// AddressScripts match payments in transaction outputs. OutPoints match
-// spends of known wallet outputs in transaction inputs. Either collection
+// AddressScripts match payments in transaction outputs. Outputs match
+// spends of watched outpoints in transaction inputs. Either collection
 // may be empty independently.
 //
 // Callers decode address scripts for their network and activate native
@@ -200,18 +200,20 @@ type WatchSet struct {
 	// AddressScripts preserves the backend-selected receiving scripts.
 	AddressScripts [][]byte
 
-	// Outputs includes outputs that still need spend observations, with
-	// the scripts they pay.
+	// Outputs includes outpoints that still need spend observations:
+	// wallet credits, with the scripts they pay, and the foreign inputs of
+	// the owned branch of unmined transactions, as LoadWatchSet documents.
 	Outputs []WatchedOutput
 }
 
-// WatchedOutput is a wallet output that still needs spend observations.
+// WatchedOutput is an outpoint that still needs spend observations.
 type WatchedOutput struct {
 	// OutPoint identifies the output.
 	OutPoint wire.OutPoint
 
 	// PkScript is the script the output pays. Neutrino needs it to match
-	// the output's spend against block filters.
+	// the output's spend against block filters. It is nil for a foreign
+	// input, whose parent output the wallet does not store.
 	PkScript []byte
 }
 

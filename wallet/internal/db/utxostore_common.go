@@ -12,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
 
@@ -262,6 +263,100 @@ func WatchOutputFromRow(hash []byte, outputIndex int64,
 		OutPoint: outPoint,
 		PkScript: tx.TxOut[index].PkScript,
 	}, nil
+}
+
+// WatchRowDecoder converts ListOutputsToWatch rows into the public UtxoInfo
+// shape. Every input row of an unmined transaction carries the full spending
+// transaction, so the decoder keeps each spender it has deserialized and a
+// spender with several foreign inputs is decoded once per read. The zero value
+// is ready to use; a decoder is meant for a single result set.
+type WatchRowDecoder struct {
+	// spenders maps a spending transaction's raw bytes to its decoded form.
+	spenders map[string]*wire.MsgTx
+}
+
+// FromRow converts one ListOutputsToWatch row. A negative inputIndex marks a
+// wallet credit, read by WatchOutputFromRow. Otherwise the row describes an
+// input of an unmined transaction, and rawTx is the spending transaction.
+func (d *WatchRowDecoder) FromRow(hash []byte, outputIndex int64, rawTx []byte,
+	inputIndex int64) (*UtxoInfo, error) {
+
+	if inputIndex < 0 {
+		return WatchOutputFromRow(hash, outputIndex, rawTx)
+	}
+
+	return d.inputFromRow(rawTx, inputIndex)
+}
+
+// inputFromRow converts a ListOutputsToWatch row for an input of an unmined
+// transaction into the public UtxoInfo shape. The watched outpoint is the
+// input's previous outpoint, read from the spending transaction itself.
+func (d *WatchRowDecoder) inputFromRow(rawTx []byte,
+	inputIndex int64) (*UtxoInfo, error) {
+
+	index, err := Int64ToUint32(inputIndex)
+	if err != nil {
+		return nil, fmt.Errorf("watch input index: %w", err)
+	}
+
+	tx, err := d.spender(rawTx)
+	if err != nil {
+		return nil, fmt.Errorf("watch input %d: %w", index, err)
+	}
+
+	if uint64(index) >= uint64(len(tx.TxIn)) {
+		return nil, fmt.Errorf("%w: watch input index %d out of range "+
+			"for tx %s with %d inputs", ErrInvalidParam, index,
+			tx.TxHash(), len(tx.TxIn))
+	}
+
+	info := WatchInput(tx.TxIn[index])
+
+	return &info, nil
+}
+
+// spender returns the decoded form of rawTx, deserializing it only on first
+// sight.
+func (d *WatchRowDecoder) spender(rawTx []byte) (*wire.MsgTx, error) {
+	tx, ok := d.spenders[string(rawTx)]
+	if ok {
+		return tx, nil
+	}
+
+	tx, err := deserializeMsgTx(rawTx)
+	if err != nil {
+		return nil, err
+	}
+
+	if d.spenders == nil {
+		d.spenders = make(map[string]*wire.MsgTx)
+	}
+
+	d.spenders[string(rawTx)] = tx
+
+	return tx, nil
+}
+
+// WatchInput returns the recovery watch entry for the output that txIn spends.
+// The parent of a foreign input is not stored, so the output script is derived
+// from the input's signature script or witness. The derivation covers
+// compressed-key P2PKH, P2SH, P2WPKH and P2WSH spends. A spend that
+// txscript.ComputePkScript rejects leaves PkScript nil, while an
+// uncompressed-key P2PKH spend and a P2TR spend yield a script that does not
+// match their output. A recovery scan still matches the outpoint in every
+// block it reads, but compact filter matching needs the correct script to
+// fetch the block.
+func WatchInput(txIn *wire.TxIn) UtxoInfo {
+	info := UtxoInfo{OutPoint: txIn.PreviousOutPoint}
+
+	pkScript, err := txscript.ComputePkScript(
+		txIn.SignatureScript, txIn.Witness,
+	)
+	if err == nil {
+		info.PkScript = pkScript.Script()
+	}
+
+	return info
 }
 
 // BuildLeasedOutput converts SQL lease-row fields into the public LeasedOutput

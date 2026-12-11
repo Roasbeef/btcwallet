@@ -3,7 +3,9 @@
 package itest
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -4248,15 +4250,24 @@ func TestListOutputsToWatchBareMultisigUsesOutputScript(t *testing.T) {
 
 	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 	require.NoError(t, err)
-	require.Len(t, utxos, 1)
+
+	// The unmined funding transaction's foreign input is watched beside
+	// the credit, so index the result by outpoint.
+	scripts := make(map[wire.OutPoint][]byte, len(utxos))
+	for _, utxo := range utxos {
+		scripts[utxo.OutPoint] = utxo.PkScript
+	}
+
+	require.Len(t, scripts, 2)
 
 	outPoint := wire.OutPoint{Hash: tx.TxHash(), Index: 0}
-	require.Equal(t, outPoint, utxos[0].OutPoint)
+	require.Contains(t, scripts, tx.TxIn[0].PreviousOutPoint)
+	require.Contains(t, scripts, outPoint)
 
 	// The watch script must be the on-chain multisig output script, not the
 	// member address's own script that the UTXO row resolves to.
-	require.Equal(t, multiSigScript, utxos[0].PkScript)
-	require.NotEqual(t, memberScript, utxos[0].PkScript)
+	require.Equal(t, multiSigScript, scripts[outPoint])
+	require.NotEqual(t, memberScript, scripts[outPoint])
 }
 
 // TestListOutputsToWatchExcludesNoChainSync verifies recovery keeps eligible
@@ -4315,11 +4326,15 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		Hash: tx.TxHash(), Index: 1,
 	}))
 
-	// Both reads should retain only the first credit. The combined read
-	// also returns that credit's address script.
+	// Both reads should retain only the first credit, beside the unmined
+	// transaction's foreign input. The combined read also returns that
+	// credit's address script.
 	expectedPoint := wire.OutPoint{
 		Hash:  tx.TxHash(),
 		Index: 0,
+	}
+	expectedPoints := []wire.OutPoint{
+		expectedPoint, tx.TxIn[0].PreviousOutPoint,
 	}
 
 	t.Run("ListOutputsToWatch", func(t *testing.T) {
@@ -4327,9 +4342,14 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 		require.NoError(t, err)
 
-		// Assert: The recovery list retains only the eligible credit.
-		require.Len(t, utxos, 1)
-		require.Equal(t, expectedPoint, utxos[0].OutPoint)
+		// Assert: The recovery list retains only the eligible credit
+		// and the foreign input.
+		points := make([]wire.OutPoint, 0, len(utxos))
+		for _, utxo := range utxos {
+			points = append(points, utxo.OutPoint)
+		}
+
+		require.ElementsMatch(t, expectedPoints, points)
 	})
 
 	t.Run("LoadWatchSet", func(t *testing.T) {
@@ -4342,9 +4362,11 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		// survive the combined read, and the outpoint carries the
 		// script it pays so Neutrino can watch its spend.
 		require.Equal(t, [][]byte{outputs[0].PkScript}, watches.AddressScripts)
-		require.Equal(t, []db.WatchedOutput{{
+		require.ElementsMatch(t, []db.WatchedOutput{{
 			OutPoint: expectedPoint,
 			PkScript: outputs[0].PkScript,
+		}, {
+			OutPoint: tx.TxIn[0].PreviousOutPoint,
 		}}, watches.Outputs)
 	})
 }
@@ -4412,15 +4434,213 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 	require.NoError(t, err)
 	setTxStatus(t, store, walletID, ancestor.TxHash(), db.TxStatusFailed)
 
+	// The fixture's funding transaction is still unmined, so its foreign
+	// input stays watched. The failed ancestor and its ineligible child are
+	// not live claimants, so neither of their inputs is watched.
+	fundingInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     funding[0].Hash,
+	})
+	require.NoError(t, err)
+
+	var fundingTx wire.MsgTx
+
+	err = fundingTx.Deserialize(bytes.NewReader(fundingInfo.SerializedTx))
+	require.NoError(t, err)
+
 	// Act: Read the combined watch set after both exclusions are persisted.
 	watches, err := store.LoadWatchSet(t.Context(), walletID)
 	require.NoError(t, err)
 
 	// Assert: The exact result detects either unexpected outpoint and also
 	// ensures that the eligible sibling credit stays watched.
-	require.Len(t, watches.Outputs, 1)
-	require.Equal(t, funding[0], watches.Outputs[0].OutPoint)
-	require.NotEmpty(t, watches.Outputs[0].PkScript)
+	require.ElementsMatch(t, []wire.OutPoint{
+		funding[0], fundingTx.TxIn[0].PreviousOutPoint,
+	}, watchedOutPoints(watches.Outputs))
+
+	// The credit carries the script it pays so Neutrino can watch its
+	// spend.
+	for _, output := range watches.Outputs {
+		if output.OutPoint == funding[0] {
+			require.NotEmpty(t, output.PkScript)
+		}
+	}
+}
+
+// outPointWatched reports whether the combined watch read and the recovery
+// read each return op.
+func outPointWatched(t *testing.T, store db.Store, walletID uint32,
+	op wire.OutPoint) (bool, bool) {
+
+	t.Helper()
+
+	watches, err := store.LoadWatchSet(t.Context(), walletID)
+	require.NoError(t, err)
+
+	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
+	require.NoError(t, err)
+
+	inRecovery := slices.ContainsFunc(utxos, func(u db.UtxoInfo) bool {
+		return u.OutPoint == op
+	})
+
+	return slices.Contains(watchedOutPoints(watches.Outputs), op), inRecovery
+}
+
+// TestWatchSetEndsForeignInputWatch verifies that a foreign input stays watched
+// only while an eligible unmined transaction claims it. A confirmed claimant
+// already settled the spend, and a Replaced or Failed claimant no longer needs
+// a competitor delivered, so none of them may keep the outpoint in either watch
+// read.
+func TestWatchSetEndsForeignInputWatch(t *testing.T) {
+	t.Parallel()
+
+	store := NewTestStore(t)
+
+	// newPayment records an account and returns an unrecorded payment to
+	// it that spends a coin the wallet does not own.
+	newPayment := func(t *testing.T, name string) (uint32, *wire.MsgTx) {
+		t.Helper()
+
+		walletID := newWallet(t, store, name)
+		createDerivedAccount(
+			t, store, walletID, db.KeyScopeBIP0084, "default",
+		)
+		addr := newDerivedAddress(
+			t, store, walletID, db.KeyScopeBIP0084, "default", false,
+		)
+
+		foreignIn, _ := newForeignP2WKHInput(t)
+		payment := wire.NewMsgTx(2)
+		payment.AddTxIn(foreignIn)
+		payment.AddTxOut(wire.NewTxOut(6_000, addr.ScriptPubKey))
+
+		return walletID, payment
+	}
+
+	// recordUnmined stores payment as a published unmined credit.
+	recordUnmined := func(t *testing.T, walletID uint32,
+		payment *wire.MsgTx) {
+
+		t.Helper()
+
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       payment,
+			Received: time.Unix(1710004500, 0),
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		})
+		require.NoError(t, err)
+
+		// The unmined claimant's input is watched before it ends.
+		inSet, inRecovery := outPointWatched(
+			t, store, walletID, payment.TxIn[0].PreviousOutPoint,
+		)
+		require.True(t, inSet)
+		require.True(t, inRecovery)
+	}
+
+	t.Run("confirmed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Build a payment and a block to confirm it in.
+		walletID, payment := newPayment(t, "wallet-foreign-confirmed")
+		block := CreateBlockFixture(t, store.Queries(), walletID, 300)
+
+		// Act: Record the payment as confirmed.
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       payment,
+			Received: time.Unix(1710004500, 0),
+			Block:    &block,
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		})
+		require.NoError(t, err)
+
+		// Assert: Neither read watches the settled input.
+		inSet, inRecovery := outPointWatched(
+			t, store, walletID, payment.TxIn[0].PreviousOutPoint,
+		)
+		require.False(t, inSet)
+		require.False(t, inRecovery)
+	})
+
+	t.Run("replaced claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record the unmined payment, then build a competitor
+		// that spends the same coin and pays only the payer.
+		walletID, payment := newPayment(t, "wallet-foreign-replaced")
+		recordUnmined(t, walletID, payment)
+
+		foreign := payment.TxIn[0].PreviousOutPoint
+		competitor := newRegularTx(
+			[]wire.OutPoint{foreign},
+			[]*wire.TxOut{wire.NewTxOut(5_000, []byte{txscript.OP_TRUE})},
+		)
+		block := CreateBlockFixture(t, store.Queries(), walletID, 301)
+
+		// Act: Deliver the confirmed competitor as the syncer does.
+		err := store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+			WalletID: walletID,
+			Transactions: []db.CreateTxParams{{
+				WalletID: walletID,
+				Tx:       competitor,
+				Received: time.Unix(1710004600, 0),
+				Block:    &block,
+				Status:   db.TxStatusPublished,
+			}},
+		})
+		require.NoError(t, err)
+
+		// Assert: The payment is Replaced, and neither read watches the
+		// input or the payment's credit any longer.
+		info, err := store.GetTx(t.Context(), db.GetTxQuery{
+			WalletID: walletID,
+			Txid:     payment.TxHash(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, db.TxStatusReplaced, info.Status)
+
+		inSet, inRecovery := outPointWatched(
+			t, store, walletID, foreign,
+		)
+		require.False(t, inSet)
+		require.False(t, inRecovery)
+
+		creditSet, creditRecovery := outPointWatched(
+			t, store, walletID,
+			wire.OutPoint{Hash: payment.TxHash(), Index: 0},
+		)
+		require.False(t, creditSet)
+		require.False(t, creditRecovery)
+	})
+
+	t.Run("failed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record the unmined payment.
+		walletID, payment := newPayment(t, "wallet-foreign-failed")
+		recordUnmined(t, walletID, payment)
+
+		// Act: Invalidate the payment as a rebroadcast cleanup would.
+		err := store.InvalidateUnminedTx(
+			t.Context(), db.InvalidateUnminedTxParams{
+				WalletID: walletID,
+				Txid:     payment.TxHash(),
+			},
+		)
+		require.NoError(t, err)
+
+		// Assert: Neither read watches the failed claimant's input.
+		inSet, inRecovery := outPointWatched(
+			t, store, walletID, payment.TxIn[0].PreviousOutPoint,
+		)
+		require.False(t, inSet)
+		require.False(t, inRecovery)
+	})
 }
 
 // TestApplyTxBatchChildBeforeParent checks that caller order does not change
