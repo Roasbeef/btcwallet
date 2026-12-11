@@ -359,7 +359,7 @@ ORDER BY a.id;
 -- separate read transaction or second database round trip.
 -- The row kind separates the two collections without multiplying them; NULLs
 -- occupy fields that do not apply. The outpoint arm uses the same eligibility
--- view as the recovery query while projecting only the outpoint identity.
+-- view as the recovery query and adds the script each output pays.
 SELECT
     FALSE AS is_outpoint,
     a.script_pub_key,
@@ -374,8 +374,16 @@ WHERE
 UNION ALL
 SELECT
     TRUE AS is_outpoint,
-    NULL::BYTEA AS script_pub_key,
-    tx_hash,
-    output_index
-FROM outputs_to_watch
-WHERE wallet_id = sqlc.arg('wallet_id');
+    oa.script_pub_key,
+    w.tx_hash,
+    w.output_index
+FROM outputs_to_watch AS w
+-- The output's script comes from its owning address so Neutrino can match
+-- the spend against block filters. Every UTXO row has an address and the
+-- transaction hash is unique per wallet, so the joins keep one row per output.
+INNER JOIN transactions AS ot
+    ON w.wallet_id = ot.wallet_id AND w.tx_hash = ot.tx_hash
+INNER JOIN utxos AS ou
+    ON ot.id = ou.tx_id AND w.output_index = ou.output_index
+INNER JOIN addresses AS oa ON ou.address_id = oa.id
+WHERE w.wallet_id = sqlc.arg('wallet_id');

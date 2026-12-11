@@ -558,7 +558,10 @@ type Querier interface {
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs
 	// occupy fields that do not apply. The outpoint arm uses the same eligibility
-	// view as the recovery query while projecting only the outpoint identity.
+	// view as the recovery query and adds the script each output pays.
+	// The output's script comes from its owning address so Neutrino can match
+	// the spend against block filters. Every UTXO row has an address and the
+	// transaction hash is unique per wallet, so the joins keep one row per output.
 	LoadWatchSet(ctx context.Context, walletID int64) ([]LoadWatchSetRow, error)
 	// Releases a lease for a UTXO ID if the lock_id matches.
 	//

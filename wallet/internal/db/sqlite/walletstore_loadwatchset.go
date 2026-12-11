@@ -50,10 +50,13 @@ func (s *Store) LoadWatchSet(ctx context.Context, walletID uint32) (db.WatchSet,
 				)
 			}
 
-			watches.OutPoints = append(
-				watches.OutPoints, wire.OutPoint{
-					Hash:  *hash,
-					Index: index,
+			watches.Outputs = append(
+				watches.Outputs, db.WatchedOutput{
+					OutPoint: wire.OutPoint{
+						Hash:  *hash,
+						Index: index,
+					},
+					PkScript: row.ScriptPubKey,
 				},
 			)
 		}
