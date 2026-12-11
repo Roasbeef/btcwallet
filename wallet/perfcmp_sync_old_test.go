@@ -142,4 +142,8 @@ func perfRunOldStartToSynced(b *testing.B, fixture, host string) {
 		hit[block.Height] = struct{}{}
 	}
 	b.Logf("startup outputs: %d, hit blocks: %d", len(utxos), len(hit))
+
+	info, err := os.Stat(path)
+	require.NoError(b, err)
+	b.Logf("perf db size bytes: %d", info.Size())
 }
