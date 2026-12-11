@@ -417,6 +417,14 @@ var allTestCases = []*testCase{
 		TestFunc: testWalletSyncBurstCarriesPayment,
 	},
 	{
+		Name:     "wallet sync replaced payment",
+		TestFunc: testWalletSyncReplacedPayment,
+	},
+	{
+		Name:     "wallet sync replaced payment offline",
+		TestFunc: testWalletSyncReplacedPaymentOffline,
+	},
+	{
 		Name:     "wallet sync coinbase payments",
 		TestFunc: testWalletSyncCoinbasePayments,
 	},
