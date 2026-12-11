@@ -77,6 +77,7 @@ relationship metadata, but do not rewrite its historical decision body.
   defines direct per-Wallet `EventSubscription` streams with split
   `BlockEvents()` / `MempoolTxns()` channels, sync-lifecycle watch ownership,
   and Wallet-owned block history and rollback. It amends ADRs 0006 and 0015.
+  ADR 0020 amends it for the Wallet's response to a block stream overflow.
 - [ADR 0018: Recording Competing
   Transactions](./0018-unconfirmed-transaction-candidates.md) retains competing
   history with indexed inputs and derives spend availability. SQL implementation
@@ -86,3 +87,7 @@ relationship metadata, but do not rewrite its historical decision body.
   fetching into a single background worker owned by `syncer` with single-shot
   event waiting so live block and mempool processing continues uninterrupted.
   It amends ADR 0004.
+- [ADR 0020: Retry Sync After Block Stream
+  Overflow](./0020-retry-sync-after-block-stream-overflow.md) restarts the
+  sync loop after a block stream overflow instead of stopping the Wallet. It
+  amends ADR 0017.

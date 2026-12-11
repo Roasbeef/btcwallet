@@ -13,7 +13,8 @@
   Wallet-owned history and rollback, and Manager-owned single-Wallet fatal
   shutdown on subscription loss.
 - **Supersedes:** None.
-- **Amended by:** None.
+- **Amended by:** [ADR 0020](0020-retry-sync-after-block-stream-overflow.md)
+  for the Wallet's response to a block stream overflow.
 - **Superseded by:** None.
 
 ## 1. Problem
