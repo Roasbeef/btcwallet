@@ -1479,3 +1479,28 @@ func TestNeutrinoClientWatchOutputSpends(t *testing.T) {
 	require.Equal(t, 1, rescan.updateArgs.Len())
 	service.AssertExpectations(t)
 }
+
+// TestScriptedOutputsDropsForeignInputs verifies that a watch set mixing
+// wallet credits with foreign inputs reaches Neutrino as the credits alone. A
+// foreign input of an unmined wallet transaction has no stored script, and
+// watchOutputSpends rejects a scriptless output, so without the filter one
+// foreign input would fail the whole live watch refresh on Neutrino.
+func TestScriptedOutputsDropsForeignInputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: One credit with its script and one foreign input without.
+	credit := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{1}, Index: 2},
+		PkScript: []byte{0x51, 0x20},
+	}
+	foreign := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{3}, Index: 4},
+	}
+
+	// Act: Filter the mixed set as WatchOutputs does for Neutrino.
+	scripted := scriptedOutputs([]WatchedOutput{foreign, credit})
+
+	// Assert: Only the credit remains, and an empty set stays empty.
+	require.Equal(t, []WatchedOutput{credit}, scripted)
+	require.Empty(t, scriptedOutputs(nil))
+}

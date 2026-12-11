@@ -298,7 +298,7 @@ func (s eventSubscription) WatchOutputs(ctx context.Context,
 	}
 
 	if watcher, ok := client.(outputSpendWatcher); ok {
-		err = watcher.watchOutputSpends(ctx, outputs)
+		err = watcher.watchOutputSpends(ctx, scriptedOutputs(outputs))
 	} else {
 		err = client.NotifySpent(points)
 	}
@@ -313,6 +313,21 @@ func (s eventSubscription) WatchOutputs(ctx context.Context,
 	}
 
 	return nil
+}
+
+// scriptedOutputs returns the outputs that carry a script. A foreign input of
+// an unmined wallet transaction has none, since the wallet does not store its
+// parent output, and compact filters cannot match its spend. Full-node
+// backends still watch it by outpoint through NotifySpent.
+func scriptedOutputs(outputs []WatchedOutput) []WatchedOutput {
+	scripted := make([]WatchedOutput, 0, len(outputs))
+	for _, output := range outputs {
+		if len(output.PkScript) > 0 {
+			scripted = append(scripted, output)
+		}
+	}
+
+	return scripted
 }
 
 // eventListener owns the writable ends for one subscription.
