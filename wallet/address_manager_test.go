@@ -3252,8 +3252,10 @@ func TestNewBulkAddressesReplaysCommittedBatch(t *testing.T) {
 	}
 }
 
-// TestAllocateNextKeyReturnsLocator verifies selector and branch handling,
-// while preserving the Store's metadata through one allocation request.
+// TestAllocateNextKeyReturnsLocator verifies selector and branch handling
+// through one allocation request. Imported accounts keep the Store's root
+// fingerprint, while seed-derived accounts report the wallet's cached root,
+// matching what account reads report for the same account.
 func TestAllocateNextKeyReturnsLocator(t *testing.T) {
 	t.Parallel()
 
@@ -3342,7 +3344,8 @@ func TestAllocateNextKeyReturnsLocator(t *testing.T) {
 			t.Parallel()
 
 			// Arrange: Expect one allocation with the caller's exact selector.
-			// A different cached fingerprint must not replace Store metadata.
+			// The cached fingerprint differs from the Store's so the assertion
+			// shows which source each account kind reports.
 			w, deps := createSQLWalletWithMocks(t)
 			w.masterFingerprint = 0x87654321
 			startLoadedWalletForTest(t, w)
@@ -3395,10 +3398,15 @@ func TestAllocateNextKeyReturnsLocator(t *testing.T) {
 			if stored.AccountNumber == nil || tc.fingerprint == nil {
 				require.Nil(t, key.Origin)
 			} else {
+				wantFingerprint := *tc.fingerprint
+				if !tc.imported {
+					wantFingerprint = w.masterFingerprint
+				}
+
 				require.Equal(t, &KeyOrigin{
 					KeyScope:             scope,
 					Account:              account,
-					MasterKeyFingerprint: *tc.fingerprint,
+					MasterKeyFingerprint: wantFingerprint,
 				}, key.Origin)
 			}
 		})
@@ -3502,7 +3510,8 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 		t.Helper()
 
 		// Arrange: Create a real legacy wallet whose ordinary address metadata
-		// leaves the root fingerprint at zero; key allocation must preserve it.
+		// leaves the root fingerprint at zero; key allocation must still
+		// report the wallet's root, as the account does.
 		dbPath := testKVDBPath(t)
 		manager := testKVDBManagerAt(t, dbPath)
 		params := sqliteCreateParams(t)
@@ -3552,7 +3561,8 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 			require.Equal(t, scope, result.key.Origin.KeyScope)
 			require.Zero(t, result.key.Origin.Account)
 			require.Equal(t, uint32(i/perBranch), result.key.Branch)
-			require.Zero(t, result.key.Origin.MasterKeyFingerprint)
+			require.Equal(t, w.masterFingerprint,
+				result.key.Origin.MasterKeyFingerprint)
 			require.Less(t, result.key.Index, uint32(perBranch))
 			locator := [2]uint32{result.key.Branch, result.key.Index}
 			require.False(t, seenPaths[locator])
@@ -3611,7 +3621,8 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint32(perBranch), key.Index)
 			require.Equal(t, uint32(branch), key.Branch)
-			require.Zero(t, key.Origin.MasterKeyFingerprint)
+			require.Equal(t, w.masterFingerprint,
+				key.Origin.MasterKeyFingerprint)
 			require.False(t, seenKeys[string(key.PubKey.SerializeCompressed())])
 		}
 	})

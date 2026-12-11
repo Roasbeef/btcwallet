@@ -366,6 +366,33 @@ func addressPageRequest() (page.Request[uint32], error) {
 	return page.NewRequest[uint32](addressManagerPageLimit)
 }
 
+// storeAddressInfo converts one store address record into wallet address
+// metadata and replaces the root fingerprint of a seed-derived child with the
+// wallet's canonical one, as canonicalStoreAccountInfo does for the account.
+// The kvdb store keeps no fingerprint for the default accounts, so their
+// children would otherwise report zero there while the SQL stores report the
+// real root. Imported-account children keep their stored fingerprint, and so
+// does every child of a shell wallet, whose cached fingerprint is zero.
+func (w *Wallet) storeAddressInfo(storeAddr *db.AddressInfo,
+	parsePubKey func([]byte) (*btcec.PublicKey, error)) (AddressInfo, error) {
+
+	info, err := addressInfoFromStoreAddress(
+		storeAddr, w.cfg.ChainParams, parsePubKey,
+	)
+	if err != nil {
+		return AddressInfo{}, err
+	}
+
+	if info.Derivation != nil && !info.accountImported &&
+		w.masterFingerprint != 0 {
+
+		fingerprint := MasterFingerprint(w.masterFingerprint)
+		info.Derivation.MasterKeyFingerprint = &fingerprint
+	}
+
+	return info, nil
+}
+
 // addressInfoFromStoreAddress converts one db-native address record into the
 // wallet-owned address metadata shape, using the caller's public-key decoder.
 func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
@@ -832,8 +859,8 @@ func (w *Wallet) handleAllocateNextKey(r allocateNextKeyReq) {
 
 	// Reuse ordinary lookup conversion for the public key and known root
 	// origin. Imported xpub children still retain their stored coordinates.
-	info, err := addressInfoFromStoreAddress(
-		stored, w.cfg.ChainParams, btcec.ParsePubKey,
+	info, err := w.storeAddressInfo(
+		stored, btcec.ParsePubKey,
 	)
 	if err != nil {
 		r.respChan <- allocateNextKeyResp{err: err}
@@ -988,8 +1015,8 @@ func (w *Wallet) deliverStoreAddresses(ctx context.Context,
 
 	addrs := make([]address.Address, 0, len(stored))
 	for i := range stored {
-		info, err := addressInfoFromStoreAddress(
-			&stored[i], w.cfg.ChainParams, btcec.ParsePubKey,
+		info, err := w.storeAddressInfo(
+			&stored[i], btcec.ParsePubKey,
 		)
 		if err != nil {
 			return nil, err
@@ -1146,8 +1173,8 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 		return AddressInfo{}, bulkAddressErr(err)
 	}
 
-	info, err := addressInfoFromStoreAddress(
-		storeAddr, w.cfg.ChainParams, btcec.ParsePubKey,
+	info, err := w.storeAddressInfo(
+		storeAddr, btcec.ParsePubKey,
 	)
 	if err != nil {
 		return AddressInfo{}, err
@@ -1240,8 +1267,8 @@ func (w *Wallet) getAddressInfoByScript(ctx context.Context,
 		return AddressInfo{}, err
 	}
 
-	return addressInfoFromStoreAddress(
-		storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
+	return w.storeAddressInfo(
+		storeAddr, w.cache.parseAddressPubKey,
 	)
 }
 
@@ -1370,8 +1397,8 @@ func (w *Wallet) appendListedAddresses(ctx context.Context,
 		// Decode complete address metadata from the store row so
 		// callers receive derivation, pubkey, and usage fields without
 		// extra per-address lookups.
-		info, err := addressInfoFromStoreAddress(
-			&storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
+		info, err := w.storeAddressInfo(
+			&storeAddr, w.cache.parseAddressPubKey,
 		)
 		if errors.Is(err, ErrUnableToExtractAddress) {
 			continue
