@@ -256,6 +256,11 @@ var leanKnownDivergences = []leanDivergence{
 	{"kvdb|twoHopResidue|allUnmined|4|rows", leanKvdbNoReplaced},
 	{"kvdb|unrecordedParentDies|allUnmined|5|rows", leanKvdbNoReplaced},
 	{"kvdb|unrecordedParentDies|allUnmined|6|rows", leanKvdbNoReplaced},
+	{"kvdb|missedDisconnect|allUnmined|6|rows", leanKvdbNoReplaced},
+	{"kvdb|ownBump|allUnmined|9|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|allUnmined|4|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|allUnmined|5|rows", leanKvdbNoReplaced},
 
 	// The ownedBranch traces, which run on PR #1632.
 	{"kvdb|conflicterDies|ownedBranch|4|rows", leanKvdbNoFailed},
@@ -298,6 +303,11 @@ var leanKnownDivergences = []leanDivergence{
 	{"kvdb|revivedSpend|ownedBranch|4|rows", leanKvdbNoReplaced},
 	{"kvdb|revivedSpend|ownedBranch|5|rows", leanKvdbNoReplaced},
 	{"kvdb|unrecordedParentDies|ownedBranch|6|rows", leanKvdbNoFailed},
+	{"kvdb|missedDisconnect|ownedBranch|6|rows", leanKvdbNoReplaced},
+	{"kvdb|ownBump|ownedBranch|9|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|ownedBranch|3|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|ownedBranch|4|rows", leanKvdbNoReplaced},
+	{"kvdb|staleVerdict|ownedBranch|5|rows", leanKvdbNoReplaced},
 }
 
 // leanKvdbNoFailed explains the kvdb row divergences after an invalidation.
