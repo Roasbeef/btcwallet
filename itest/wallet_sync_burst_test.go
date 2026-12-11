@@ -3,6 +3,10 @@
 package itest
 
 import (
+	"bytes"
+
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/wallet"
@@ -70,6 +74,61 @@ func testWalletSyncDeepReorgBurst(h *bwtest.HarnessTest) {
 	// confirms it again.
 	h.AssertWalletSynced(w)
 	assertWalletServes(h, w, funding.WalletOutpoints[0], 1)
+}
+
+// testWalletSyncBurstCarriesPayment verifies that a payment confirmed inside a
+// block burst reaches the wallet. The burst overflows the live subscription,
+// which discards buffered block events along with any wallet transactions
+// they carry, so the coin must be recovered by the catch-up scan that follows.
+func testWalletSyncBurstCarriesPayment(h *bwtest.HarnessTest) {
+	w, _ := h.NewWallet(bwtest.WalletFixture{})
+	addr := h.NewWalletAddress(w)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(h, err)
+
+	// Arrange: the isolated miner matures its first coinbases, pays the
+	// wallet from them, and buries the payment under the rest of the
+	// burst.
+	peer := h.SpawnTempMiner()
+	_, startHeight := h.GetBestBlock()
+
+	const matureBlocks = 110
+	peer.MineEmptyBlocks(matureBlocks)
+
+	const amount = btcutil.Amount(2_500_000)
+
+	txid := peer.SendOutput(
+		&wire.TxOut{Value: int64(amount), PkScript: pkScript},
+		bwtest.MinerFeeRate,
+	)
+	payBlock := peer.MineBlocksAndAssertNumTxns(1, 1)[0]
+	require.Equal(h, *txid, payBlock.Transactions[1].TxHash())
+
+	blocks := peer.MineEmptyBlocks(syncBurstBlocks - matureBlocks - 1)
+	tip := blocks[len(blocks)-1].BlockHash()
+
+	var coin wire.OutPoint
+	for i, out := range payBlock.Transactions[1].TxOut {
+		if bytes.Equal(out.PkScript, pkScript) {
+			coin = wire.OutPoint{Hash: *txid, Index: uint32(i)}
+		}
+	}
+
+	require.Equal(h, *txid, coin.Hash)
+
+	// Act: reconnect, so the payment arrives inside the burst.
+	h.ConnectToMiner(peer)
+	h.WaitForMinerTip(tip, startHeight+syncBurstBlocks)
+
+	// Assert: the wallet holds the coin, confirmed at its burst depth.
+	h.AssertWalletSynced(w)
+
+	utxo, err := w.GetUtxo(h.Context(), coin)
+	require.NoError(h, err)
+	require.Equal(h, amount, utxo.Amount)
+	require.Equal(h, int32(syncBurstBlocks-matureBlocks), utxo.Confirmations)
+
+	assertWalletServes(h, w, coin, 0)
 }
 
 // assertWalletServes checks that w still follows the chain after a burst: one

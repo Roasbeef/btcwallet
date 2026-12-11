@@ -407,6 +407,11 @@ var allTestCases = []*testCase{
 		Name:     "wallet sync deep reorg burst",
 		TestFunc: testWalletSyncDeepReorgBurst,
 	},
+
+	{
+		Name:     "wallet sync burst carries payment",
+		TestFunc: testWalletSyncBurstCarriesPayment,
+	},
 	{
 		Name:     "wallet sync coinbase payments",
 		TestFunc: testWalletSyncCoinbasePayments,
