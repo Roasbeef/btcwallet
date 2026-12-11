@@ -33,28 +33,25 @@ import (
 const leanWalletVectorsPath = "testdata/lean_wallet_vectors.json"
 
 // leanStoreWatchRule names the Lean watch rule that this tree's LoadWatchSet
-// implements. Master watches only the credits of eligible rows, which is the
-// model's creditsOnly rule.
-const leanStoreWatchRule = "creditsOnly"
+// implements. PR #1632 adds the foreign inputs of the owned unmined branch to
+// the credits, which is the model's ownedBranch rule.
+const leanStoreWatchRule = "ownedBranch"
 
 // leanRuleSkips gives the reason a trace under a watch rule is not replayed
-// against this tree. The other rules need the foreign-input watch arm of PR
-// #1632 (branch unmined-input-watch), which master's LoadWatchSet lacks.
-var leanRuleSkips = map[string]string{
-	"allUnmined": "the allUnmined rule needs the foreign-input watch " +
-		"arm of PR #1632 (branch unmined-input-watch); master's " +
-		"LoadWatchSet watches credits only",
-	"ownedBranch": "the ownedBranch rule needs the foreign-input watch " +
-		"arm of PR #1632 (branch unmined-input-watch); master's " +
-		"LoadWatchSet watches credits only",
-}
+// against this tree. Every rule is replayed on this branch.
+var leanRuleSkips = map[string]string{}
 
 // leanWatchUnchecked gives the reason a rule's traces are replayed with the
 // watch-set comparison off. The store's writes do not depend on the rule,
 // because each step feeds the transactions the model delivered, so such a
 // replay still checks rows and coins; only LoadWatchSet computes another
 // rule.
-var leanWatchUnchecked = map[string]string{}
+var leanWatchUnchecked = map[string]string{
+	"creditsOnly": "master's rule; LoadWatchSet on this branch also " +
+		"watches the foreign inputs of the owned unmined branch",
+	"allUnmined": "#1632 settled on the owned branch, so LoadWatchSet " +
+		"does not watch the inputs of unmined rows off that branch",
+}
 
 // leanHeightBase is the real height of the model's block 0. The block below
 // it is recorded before every trace so that a disconnect of the model's first
@@ -209,6 +206,87 @@ var leanKnownDivergences = []leanDivergence{
 	{"kvdb|parentDroppedChild|creditsOnly|5|rows", leanKvdbNoFailed},
 	{"kvdb|parentDroppedChild|creditsOnly|6|rows", leanKvdbNoFailed},
 	{"kvdb|recordedParentGuard|creditsOnly|9|rows", leanKvdbNoFailed},
+
+	// The allUnmined traces, which run on PR #1632.
+	{"kvdb|conflicterDies|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|conflicterDies|allUnmined|4|rows", leanKvdbNoReplaced},
+	{"kvdb|doubleSpendBlock|allUnmined|2|rows", leanKvdbNoReplaced},
+	{"kvdb|doubleSpendBlock|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|allUnmined|4|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|allUnmined|5|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|allUnmined|6|rows", leanKvdbNoReplaced},
+	{"kvdb|parentDropped|allUnmined|4|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|allUnmined|5|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|allUnmined|6|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedSpend|allUnmined|4|rows", leanKvdbNoFailed},
+	{"kvdb|paymentParentDies|allUnmined|5|rows", leanKvdbNoFailed},
+	{"kvdb|rbfCascade8Confirm|allUnmined|10|rows", leanKvdbNoReplaced},
+	{"kvdb|recordedParentGuard|allUnmined|9|rows", leanKvdbNoFailed},
+	{"kvdb|replacedPayment|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|replacementDisconnected|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|replacementDisconnected|allUnmined|4|rows", leanKvdbNoReplaced},
+	{
+		"kvdb|replacementDisconnected|allUnmined|5|balance",
+		leanKvdbOrphanChild,
+	},
+	{"kvdb|replacementDisconnected|allUnmined|5|rows", leanKvdbOrphanChild},
+	{
+		"kvdb|replacementDisconnected|allUnmined|5|spendable",
+		leanKvdbOrphanChild,
+	},
+	{
+		"kvdb|replacementDisconnected|allUnmined|5|utxos",
+		leanKvdbOrphanChild,
+	},
+	{"kvdb|replacementDisconnected|allUnmined|6|rows", leanKvdbNoReplaced},
+	{"kvdb|revivedSpend|allUnmined|3|rows", leanKvdbNoReplaced},
+	{"kvdb|revivedSpend|allUnmined|4|rows", leanKvdbNoReplaced},
+	{"kvdb|revivedSpend|allUnmined|5|rows", leanKvdbNoReplaced},
+	{"kvdb|twoHopResidue|allUnmined|4|rows", leanKvdbNoReplaced},
+	{"kvdb|unrecordedParentDies|allUnmined|5|rows", leanKvdbNoReplaced},
+	{"kvdb|unrecordedParentDies|allUnmined|6|rows", leanKvdbNoReplaced},
+
+	// The ownedBranch traces, which run on PR #1632.
+	{"kvdb|conflicterDies|ownedBranch|4|rows", leanKvdbNoFailed},
+	{"kvdb|doubleSpendBlock|ownedBranch|2|rows", leanKvdbNoReplaced},
+	{"kvdb|doubleSpendBlock|ownedBranch|3|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|ownedBranch|4|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|ownedBranch|5|rows", leanKvdbNoReplaced},
+	{"kvdb|ownedParentDies|ownedBranch|6|rows", leanKvdbNoReplaced},
+	{"kvdb|parentDropped|ownedBranch|4|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|ownedBranch|5|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|ownedBranch|6|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedSpend|ownedBranch|4|rows", leanKvdbNoFailed},
+	{"kvdb|paymentParentDies|ownedBranch|5|rows", leanKvdbNoFailed},
+	{"kvdb|recordedParentGuard|ownedBranch|9|rows", leanKvdbNoFailed},
+	{"kvdb|replacedPayment|ownedBranch|3|rows", leanKvdbNoReplaced},
+	{"kvdb|replacementDisconnected|ownedBranch|3|rows", leanKvdbNoReplaced},
+	{"kvdb|replacementDisconnected|ownedBranch|4|rows", leanKvdbNoReplaced},
+	{
+		"kvdb|replacementDisconnected|ownedBranch|5|balance",
+		leanKvdbOrphanChild,
+	},
+	{
+		"kvdb|replacementDisconnected|ownedBranch|5|rows",
+		leanKvdbOrphanChild,
+	},
+	{
+		"kvdb|replacementDisconnected|ownedBranch|5|spendable",
+		leanKvdbOrphanChild,
+	},
+	{
+		"kvdb|replacementDisconnected|ownedBranch|5|utxos",
+		leanKvdbOrphanChild,
+	},
+	{"kvdb|replacementDisconnected|ownedBranch|6|rows", leanKvdbNoReplaced},
+	{
+		"kvdb|replacementDisconnected|ownedBranch|6|watch",
+		leanKvdbOrphanChild,
+	},
+	{"kvdb|revivedSpend|ownedBranch|3|rows", leanKvdbNoReplaced},
+	{"kvdb|revivedSpend|ownedBranch|4|rows", leanKvdbNoReplaced},
+	{"kvdb|revivedSpend|ownedBranch|5|rows", leanKvdbNoReplaced},
+	{"kvdb|unrecordedParentDies|ownedBranch|6|rows", leanKvdbNoFailed},
 }
 
 // leanKvdbNoFailed explains the kvdb row divergences after an invalidation.
@@ -221,6 +299,40 @@ const leanKvdbNoFailed = "backend design, not a bug: kvdb keeps no Failed " +
 	"at :1426), while the model keeps the rows as Failed, transcribing " +
 	"the SQL store (formal/lean/Formal/Wallet/Store.lean:339, " +
 	"Store.invalidate). Coins and balance agree."
+
+// leanKvdbNoReplaced explains the kvdb row divergences after a confirmed
+// replacement. It is neither a model bug nor a code bug: kvdb deletes the
+// losing branch (wtxmgr/unconfirmed.go:117, removeConflict), while the model
+// keeps it as Replaced and Failed rows, transcribing the SQL store's
+// handleTxConflicts (wallet/internal/db/txstore_common.go:1247,
+// formal/lean/Formal/Wallet/Store.lean Store.handleConflicts). Coins and
+// balance agree.
+const leanKvdbNoReplaced = "backend design, not a bug: kvdb keeps no " +
+	"Replaced history. A confirmed replacement deletes the losing " +
+	"branch (wtxmgr/unconfirmed.go:117, removeConflict), while the " +
+	"model keeps it as Replaced and Failed rows, transcribing the SQL " +
+	"store (wallet/internal/db/txstore_common.go:1247, " +
+	"handleTxConflicts). Coins and balance agree."
+
+// leanKvdbOrphanChild explains the one kvdb divergence in coins. After the
+// replacement tx2 confirms, kvdb has deleted tx1; the block then
+// disconnects, and k1, a wallet spend of tx1's output, arrives. The SQL
+// store refuses it because its recorded parent is Replaced
+// (validateCreateTxInputs, txstore_common.go:1297, the model's
+// Store.invalidParent); kvdb has no parent row to check
+// (wtxmgr/unconfirmed.go:16, insertMemPoolTx) and records it. Against the
+// spec kvdb's coin 4:0 is real (the SQL store understates, a gap the model
+// documents in Scenarios.lean:636), but kvdb also counts it as spendable and
+// in the balance, while the spec calls it contested (tx1 and tx2 are both
+// live again). That overstatement is a kvdb code bug. The watch divergence
+// at the next step follows from the recorded k1.
+const leanKvdbOrphanChild = "kvdb code bug (spendable overstated): kvdb " +
+	"deleted the Replaced parent (wtxmgr/unconfirmed.go:117), so after " +
+	"the disconnect it records the child k1 (wtxmgr/unconfirmed.go:16) " +
+	"that SQL refuses (wallet/internal/db/txstore_common.go:1297, " +
+	"Store.invalidParent). The coin 4:0 is in the spec's utxos, but the " +
+	"spec counts it contested; kvdb lists it as spendable with balance " +
+	"800 against the spec's 0."
 
 // leanDivergenceIndex maps each known divergence key to its reason.
 func leanDivergenceIndex() map[string]string {
